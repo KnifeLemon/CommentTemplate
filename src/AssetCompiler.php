@@ -197,9 +197,22 @@ class AssetCompiler
         // Process @echo directive first (before other directives)
         $content = $this->processEchoInAsset($content, $this->data);
         
-        // Process @asset directive using preg_replace_callback for safe replacement
+        // Process @assetDir directive (copy directory, remove comment)
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
         $content = preg_replace_callback(
-            '/<!--@asset\((.*?)\)-->/',
+            '/(?:<!--|\/\*)\s*@assetDir\((.*?)\)\s*(?:-->|\*\/)/',
+            function($matches) use ($assetManager) {
+                $path = trim($matches[1]); // Trim whitespace from path
+                $assetManager->copyAsset($path);
+                return ''; // Remove the directive from output
+            },
+            $content
+        );
+        
+        // Process @asset directive using preg_replace_callback for safe replacement
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
+        $content = preg_replace_callback(
+            '/(?:<!--|\/\*)\s*@asset\((.*?)\)\s*(?:-->|\*\/)/',
             function($matches) use ($assetManager) {
                 $path = trim($matches[1]); // Trim whitespace from path
                 return $assetManager->copyAsset($path);
@@ -208,8 +221,9 @@ class AssetCompiler
         );
 
         // Process @base64 directive using preg_replace_callback for safe replacement
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
         $content = preg_replace_callback(
-            '/<!--@base64\((.*?)\)-->/',
+            '/(?:<!--|\/\*)\s*@base64\((.*?)\)\s*(?:-->|\*\/)/',
             function($matches) {
                 $path = trim($matches[1]); // path (trim whitespace)
                 $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
