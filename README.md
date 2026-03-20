@@ -40,6 +40,7 @@ $template->setPublicPath(__DIR__);        // Root directory (where index.php is)
 $template->setSkinPath('templates');      // Relative to public path
 $template->setAssetPath('assets');        // Relative to public path
 $template->setFileExtension('.php');
+$template->setCacheBusting(true);         // Append ?timestamp to asset URLs
 
 // Render template
 $template->render('homepage', [
@@ -65,6 +66,7 @@ $app->register('view', Engine::class, [], function (Engine $engine) {
     $engine->setSkinPath('views');             // Relative to public path
     $engine->setAssetPath('assets');           // Relative to public path
     $engine->setFileExtension('.php');
+    $engine->setCacheBusting(true);            // Enable cache busting
 });
 
 $app->map('render', function(string $template, array $data) use ($app): void {
@@ -86,7 +88,8 @@ $app->register('view', Engine::class, [
     __DIR__,                // Public path (root directory where index.php is)
     'views',                // Templates path (relative to public path) 
     'assets',               // Asset path (relative to public path)
-    '.php'                  // File extension
+    '.php',                 // File extension
+    true                    // Enable cache busting
 ]);
 
 $app->map('render', function(string $template, array $data) use ($app): void {
@@ -157,6 +160,67 @@ Use layouts to create a common structure:
 - Use `*` to match multiple files: `<!--@css(/css/*.css)-->`
 - Files are processed in alphabetical order for consistent output
 - Works with all asset directives: `@css`, `@js`, `@jsAsync`, `@jsDefer`, etc.
+
+**Priority Ordering:**
+
+All asset directives (`@css`, `@cssSingle`, `@js`, `@jsAsync`, `@jsDefer`, `@jsTop`, `@jsTopAsync`, `@jsTopDefer`, `@jsSingle`, `@jsSingleAsync`, `@jsSingleDefer`) support optional priority ordering by adding a number after the file path:
+
+```html
+<!--@js(file, priority)-->
+<!--@css(file, priority)-->
+```
+
+Priority rules:
+- **No priority**: Files are loaded in the order they appear in the template
+- **All prioritized**: Sorted by priority number (ascending)
+- **Mixed**: Prioritized files first (sorted by number), then non-prioritized in original order
+
+```html
+<!-- No priority: loaded in order file1 → file2 → file3 -->
+<!--@js(js/file1.js)-->
+<!--@js(js/file2.js)-->
+<!--@js(js/file3.js)-->
+
+<!-- All prioritized: loaded in order file2 → file3 → file1 -->
+<!--@js(js/file1.js, 3)-->
+<!--@js(js/file2.js, 1)-->
+<!--@js(js/file3.js, 2)-->
+
+<!-- Mixed: prioritized first, then non-prioritized → file2 → file1 → file3 -->
+<!--@js(js/file1.js, 3)-->
+<!--@js(js/file2.js, 1)-->
+<!--@js(js/file3.js)-->
+
+<!-- Works with CSS too -->
+<!--@css(css/reset.css, 1)-->
+<!--@css(css/theme.css, 3)-->
+<!--@css(css/layout.css, 2)-->
+```
+
+#### Cache Busting
+
+Enable cache busting to append a timestamp query string (`?{filemtime}`) to compiled asset URLs. This forces browsers to reload assets when files are updated.
+
+```php
+// Via constructor (5th parameter)
+$template = new Engine(__DIR__, 'views', 'assets', '.php', true);
+
+// Via setter
+$template->setCacheBusting(true);
+```
+
+**Output comparison:**
+```html
+<!-- cacheBusting = false (default) -->
+<link rel="stylesheet" href="/assets/css/a1b2c3.css">
+<script src="/assets/js/d4e5f6.js"></script>
+
+<!-- cacheBusting = true -->
+<link rel="stylesheet" href="/assets/css/a1b2c3.css?1742486400">
+<script src="/assets/js/d4e5f6.js?1742486400"></script>
+```
+
+Works with all asset types: `@css`, `@cssSingle`, `@js`, `@jsAsync`, `@jsDefer`, `@jsTop`, `@jsTopAsync`, `@jsTopDefer`, `@jsSingle`, `@jsSingleAsync`, `@jsSingleDefer`.
 
 #### Base64 Encoding
 ```html
@@ -453,7 +517,7 @@ Template comments are completely removed from the output and won't appear in the
 
 #### Constructor
 ```php
-public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "")
+public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "", bool $cacheBusting = false)
 ```
 
 #### Methods
@@ -476,6 +540,9 @@ public function __construct(string $publicPath = "", string $skinPath = "", stri
 **setAssetPath(string $path): void**
 - Set asset storage path (supports both relative and absolute paths)
 
+**setCacheBusting(bool $enabled): void**
+- Enable or disable cache busting (appends `?{filemtime}` to asset URLs)
+
 **getPublicPath(): string**
 - Get current public path
 
@@ -487,6 +554,9 @@ public function __construct(string $publicPath = "", string $skinPath = "", stri
 
 **getAssetPath(): string**
 - Get current asset storage path
+
+**getCacheBusting(): bool**
+- Get current cache busting setting
 
 This will:
 1. Minify and combine CSS files

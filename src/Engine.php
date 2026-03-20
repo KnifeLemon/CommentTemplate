@@ -70,6 +70,7 @@ class Engine
     private string $fileExtension;
     private ?AssetManager $assetManager = null;
     private bool $hasTracy = false;
+    private bool $cacheBusting = false;
 
     protected int $layoutModifyTime = 0;
     
@@ -79,7 +80,7 @@ class Engine
      * @param string $skinPath Path to template files
      * @param string $fileExtension Template file extension
      */
-    public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "")
+    public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "", bool $cacheBusting = false)
     {
         // if has \Flight Class
         if (class_exists('\Flight')) {
@@ -123,6 +124,7 @@ class Engine
         
         $this->assetPath = $assetPath;
         $this->fileExtension = $fileExtension;
+        $this->cacheBusting = $cacheBusting;
 
         // Initialize Tracy logger if available
         TemplateLogger::init();
@@ -265,7 +267,7 @@ class Engine
         $this->processEcho($html, $data);
 
         // Asset 파일을 컴파일하고 HTML에 추가합니다.
-        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data);
+        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting);
         
         $assetCompiler->compileAssets(AssetType::CSS_SINGLE, $templatePath, $html, self::PATTERN);
         $assetCompiler->compileAssets(AssetType::CSS, $templatePath, $html, self::PATTERN);
@@ -567,6 +569,27 @@ class Engine
     public function setFileExtension(string $extension): void
     {
         $this->fileExtension = $extension;
+    }
+
+    /**
+     * Enable or disable cache busting for asset URLs
+     * When enabled, appends ?{filemtime} to compiled asset URLs
+     *
+     * @param bool $enabled Whether to enable cache busting
+     */
+    public function setCacheBusting(bool $enabled): void
+    {
+        $this->cacheBusting = $enabled;
+    }
+
+    /**
+     * Get cache busting setting
+     *
+     * @return bool Whether cache busting is enabled
+     */
+    public function getCacheBusting(): bool
+    {
+        return $this->cacheBusting;
     }
 
     /**

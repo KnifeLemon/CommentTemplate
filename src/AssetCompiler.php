@@ -14,13 +14,15 @@ class AssetCompiler
     private int $layoutModifyTime;
     private string $assetPath;
     private array $data;
+    private bool $cacheBusting;
 
-    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [])
+    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false)
     {
         $this->publicPath = $publicPath;
         $this->skinPath = $skinPath;
         $this->layoutModifyTime = $layoutModifyTime;
         $this->data = $data;
+        $this->cacheBusting = $cacheBusting;
         
         // Support both relative and absolute asset paths
         if (strpos($assetPath, DIRECTORY_SEPARATOR) !== false || strpos($assetPath, '/') !== false) {
@@ -102,6 +104,11 @@ class AssetCompiler
 
         $this->saveFileIfNecessary($minifiedPath, $minifiedContent, $files, $templatePath);
 
+        // Append cache busting query string
+        if ($this->cacheBusting && file_exists($minifiedPath)) {
+            $minifiedUrl .= '?' . filemtime($minifiedPath);
+        }
+
         // Log compilation (combined files)
         if ($assetType === AssetType::CSS) {
             $originalSize = array_sum(array_map('filesize', $files));
@@ -148,6 +155,11 @@ class AssetCompiler
             // if file exists And modify time is older than source file
             if (!file_exists($singleAssetPath) || filemtime($singleAssetPath) < filemtime($file)) {
                 file_put_contents($singleAssetPath, $processedAsset);
+            }
+
+            // Append cache busting query string
+            if ($this->cacheBusting && file_exists($singleAssetPath)) {
+                $singleAssetUrl .= '?' . filemtime($singleAssetPath);
             }
             
             // Log single file (no minification)
@@ -370,14 +382,25 @@ class AssetCompiler
     /**
      * Extract asset files from HTML and return file paths
      * Supports wildcards like *.css or folder/*.js
+     * Supports optional priority ordering: <!--@js(file, 1)-->
+     * - No priority: files are returned in the order they appear
+     * - All prioritized: sorted by priority number (ascending)
+     * - Mixed: prioritized files first (sorted), then non-prioritized in original order
      */
     private function getAssetFiles(string &$html, string $pattern): array
     {
-        $files = [];
+        $filesWithPriority = [];
+        $filesWithoutPriority = [];
+
         if (preg_match_all($pattern, $html, $matches)) {
-            foreach ($matches[1] as $index => $path) {
+            foreach ($matches[1] as $index => $rawPath) {
                 // replace comment to empty
                 $html = str_replace($matches[0][$index], '', $html);
+
+                // Parse priority: "file, 3" -> path="file", priority=3
+                $parts = array_map('trim', explode(',', $rawPath, 2));
+                $path = $parts[0];
+                $priority = (isset($parts[1]) && is_numeric(trim($parts[1]))) ? (int)trim($parts[1]) : null;
 
                 $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                 
@@ -392,19 +415,35 @@ class AssetCompiler
                         sort($matchedFiles);
                         foreach ($matchedFiles as $matchedFile) {
                             if (is_file($matchedFile)) {
-                                $files[] = $matchedFile;
+                                if ($priority !== null) {
+                                    $filesWithPriority[] = ['file' => $matchedFile, 'priority' => $priority];
+                                } else {
+                                    $filesWithoutPriority[] = $matchedFile;
+                                }
                             }
                         }
                     }
                 } else {
                     // Single file path
                     if (file_exists($realPath)) {
-                        $files[] = $realPath;
+                        if ($priority !== null) {
+                            $filesWithPriority[] = ['file' => $realPath, 'priority' => $priority];
+                        } else {
+                            $filesWithoutPriority[] = $realPath;
+                        }
                     }
                 }
             }
         }
-        return $files;
+
+        // Sort prioritized files by priority number (ascending)
+        usort($filesWithPriority, function ($a, $b) {
+            return $a['priority'] - $b['priority'];
+        });
+
+        // Prioritized files first, then non-prioritized in original order
+        $result = array_map(function ($item) { return $item['file']; }, $filesWithPriority);
+        return array_merge($result, $filesWithoutPriority);
     }
 
     /**
