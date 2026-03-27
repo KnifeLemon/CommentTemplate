@@ -232,7 +232,7 @@ class Engine
 
                 // insert content into layout
                 if (preg_match(self::PATTERN['content'], $layoutHtml)) {
-                    $html = preg_replace(self::PATTERN['content'], $html, $layoutHtml);
+                    $html = preg_replace(self::PATTERN['content'], str_replace(['\\', '$'], ['\\\\', '\\$'], $html), $layoutHtml);
                 } else {
                     throw new Exception("Content Comment not has " . $layoutPath . " file\n" . "need \"" . str_replace('/', '', self::PATTERN['content']) . "\" comment in layout file");
                 }
