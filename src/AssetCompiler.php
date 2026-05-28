@@ -13,12 +13,16 @@ class AssetCompiler
     private string $skinPath;
     private int $layoutModifyTime;
     private string $assetPath;
+    private array $data;
+    private bool $cacheBusting;
 
-    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets')
+    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false)
     {
         $this->publicPath = $publicPath;
         $this->skinPath = $skinPath;
         $this->layoutModifyTime = $layoutModifyTime;
+        $this->data = $data;
+        $this->cacheBusting = $cacheBusting;
         
         // Support both relative and absolute asset paths
         if (strpos($assetPath, DIRECTORY_SEPARATOR) !== false || strpos($assetPath, '/') !== false) {
@@ -87,19 +91,8 @@ class AssetCompiler
             $fileContent = file_get_contents($file);
             $processedContent = $this->processAssetDirectives($fileContent);
             
-            // Create a temporary file with processed content
-            $tempFile = tempnam(sys_get_temp_dir(), 'ct_') . '.' . $assetExtension;
-            file_put_contents($tempFile, $processedContent);
-            
-            // Add the temporary file to minifier
-            $minifier->add($tempFile);
-            
-            // Register for cleanup
-            register_shutdown_function(function() use ($tempFile) {
-                if (file_exists($tempFile)) {
-                    unlink($tempFile);
-                }
-            });
+            // Add processed content directly as string to avoid path rewriting by minifier
+            $minifier->add($processedContent);
         }
 
         // Minify 처리와 파일 저장 처리부
@@ -110,6 +103,25 @@ class AssetCompiler
         $minifiedContent = $minifier->minify();
 
         $this->saveFileIfNecessary($minifiedPath, $minifiedContent, $files, $templatePath);
+
+        // Append cache busting query string
+        if ($this->cacheBusting && file_exists($minifiedPath)) {
+            $minifiedUrl .= '?' . filemtime($minifiedPath);
+        }
+
+        // Log compilation (combined files)
+        if ($assetType === AssetType::CSS) {
+            $originalSize = array_sum(array_map('filesize', $files));
+            TemplateLogger::logCssCompilation($files, $originalSize, strlen($minifiedContent), $minifiedPath, false);
+        } else {
+            $originalSize = array_sum(array_map('filesize', $files));
+            $options = [
+                'async' => in_array($assetType, [AssetType::JS_ASYNC, AssetType::JS_TOP_ASYNC]),
+                'defer' => in_array($assetType, [AssetType::JS_DEFER, AssetType::JS_TOP_DEFER]),
+                'position' => in_array($assetType, [AssetType::JS_TOP, AssetType::JS_TOP_ASYNC, AssetType::JS_TOP_DEFER]) ? 'top' : 'bottom',
+            ];
+            TemplateLogger::logJsCompilation($files, $originalSize, strlen($minifiedContent), $minifiedPath, $options, false);
+        }
 
         $this->injectAssetHtml($assetType, $minifiedUrl, $html);
     }
@@ -144,6 +156,26 @@ class AssetCompiler
             if (!file_exists($singleAssetPath) || filemtime($singleAssetPath) < filemtime($file)) {
                 file_put_contents($singleAssetPath, $processedAsset);
             }
+
+            // Append cache busting query string
+            if ($this->cacheBusting && file_exists($singleAssetPath)) {
+                $singleAssetUrl .= '?' . filemtime($singleAssetPath);
+            }
+            
+            // Log single file (no minification)
+            $originalSize = filesize($file);
+            $processedSize = strlen($processedAsset);
+            
+            if ($assetType === AssetType::CSS_SINGLE) {
+                TemplateLogger::logCssCompilation([$file], $originalSize, $processedSize, $singleAssetPath, true);
+            } else {
+                $options = [
+                    'async' => in_array($assetType, [AssetType::JS_SINGLE_ASYNC, AssetType::JS_TOP_ASYNC]),
+                    'defer' => in_array($assetType, [AssetType::JS_SINGLE_DEFER, AssetType::JS_TOP_DEFER]),
+                    'position' => in_array($assetType, [AssetType::JS_TOP, AssetType::JS_TOP_ASYNC, AssetType::JS_TOP_DEFER]) ? 'top' : 'bottom',
+                ];
+                TemplateLogger::logJsCompilation([$file], $originalSize, $processedSize, $singleAssetPath, $options, true);
+            }
             
             $this->injectAssetHtml($assetType, $singleAssetUrl, $html);
         }
@@ -157,50 +189,81 @@ class AssetCompiler
      */
     private function processAssetDirectives(string $content): string
     {
-        // Process @asset directive
-        if (preg_match_all('/<!--@asset\((.*?)\)-->/', $content, $matches, PREG_SET_ORDER)) {
-            // Use the same logic as CommentTemplate for asset path calculation
-            $assetTargetPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
-                ? $this->assetPath 
-                : $this->publicPath . DIRECTORY_SEPARATOR . $this->assetPath;
-            
-            // Calculate webRootPath for URL generation
-            if (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) {
-                // Absolute path - calculate relative path from publicPath
-                $webRootPath = str_replace($this->publicPath, '', $this->assetPath);
-                $webRootPath = trim($webRootPath, '/\\');
-            } else {
-                // Relative path
-                $webRootPath = $this->assetPath;
-            }
-            
-            $assetManager = new AssetManager($this->skinPath, $assetTargetPath, $webRootPath);
-            
-            foreach ($matches as $match) {
-                $fullMatch = $match[0]; // <!--@asset(path)-->
-                $path = $match[1]; // path
-                $publicUrl = $assetManager->copyAsset($path);
-                $content = str_replace($fullMatch, $publicUrl, $content);
-            }
+        // Use the same logic as CommentTemplate for asset path calculation
+        $assetTargetPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
+            ? $this->assetPath 
+            : $this->publicPath . DIRECTORY_SEPARATOR . $this->assetPath;
+        
+        // Calculate webRootPath for URL generation
+        if (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) {
+            // Absolute path - calculate relative path from publicPath
+            $webRootPath = str_replace($this->publicPath, '', $this->assetPath);
+            $webRootPath = trim($webRootPath, '/\\');
+        } else {
+            // Relative path
+            $webRootPath = $this->assetPath;
         }
+        
+        $assetManager = new AssetManager($this->skinPath, $assetTargetPath, $webRootPath);
+        
+        // Process @echo directive first (before other directives)
+        $content = $this->processEchoInAsset($content, $this->data);
+        
+        // Process @assetDir directive (copy directory, remove comment)
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
+        $content = preg_replace_callback(
+            '/(?:<!--|\/\*)\s*@assetDir\((.*?)\)\s*(?:-->|\*\/)/',
+            function($matches) use ($assetManager) {
+                $path = trim($matches[1]); // Trim whitespace from path
+                $assetManager->copyAsset($path);
+                return ''; // Remove the directive from output
+            },
+            $content
+        );
+        
+        // Process @asset directive using preg_replace_callback for safe replacement
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
+        $content = preg_replace_callback(
+            '/(?:<!--|\/\*)\s*@asset\((.*?)\)\s*(?:-->|\*\/)/',
+            function($matches) use ($assetManager) {
+                $path = trim($matches[1]); // Trim whitespace from path
+                return $assetManager->copyAsset($path);
+            },
+            $content
+        );
 
-        // Process @base64 directive  
-        if (preg_match_all('/<!--@base64\((.*?)\)-->/', $content, $matches, PREG_SET_ORDER)) {
-            foreach ($matches as $match) {
-                $fullMatch = $match[0]; // <!--@base64(path)-->
-                $path = $match[1]; // path
+        // Process @base64 directive using preg_replace_callback for safe replacement
+        // Supports both HTML (<!--...-->) and CSS/JS (/* ... */) comment styles
+        $content = preg_replace_callback(
+            '/(?:<!--|\/\*)\s*@base64\((.*?)\)\s*(?:-->|\*\/)/',
+            function($matches) {
+                $path = trim($matches[1]); // path (trim whitespace)
                 $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                 if (file_exists($realPath)) {
                     $data = file_get_contents($realPath);
                     $finfo = finfo_open(FILEINFO_MIME_TYPE);
                     $mimeType = finfo_file($finfo, $realPath);
                     finfo_close($finfo);
-                    $base64 = 'data:' . $mimeType . ';base64,' . base64_encode($data);
-                    $content = str_replace($fullMatch, $base64, $content);
+                    return 'data:' . $mimeType . ';base64,' . base64_encode($data);
                 }
-            }
-        }
+                return $matches[0]; // Return original if file not found
+            },
+            $content
+        );
 
+        return $content;
+    }
+
+    /**
+     * Process @echo directives in asset files
+     *
+     * @param string $content Asset content to process
+     * @param array $data Template data for variable scope
+     * @return string Processed content
+     */
+    private function processEchoInAsset(string $content, array $data): string
+    {
+        EchoProcessor::process($content, $data);
         return $content;
     }
 
@@ -318,22 +381,69 @@ class AssetCompiler
 
     /**
      * Extract asset files from HTML and return file paths
+     * Supports wildcards like *.css or folder/*.js
+     * Supports optional priority ordering: <!--@js(file, 1)-->
+     * - No priority: files are returned in the order they appear
+     * - All prioritized: sorted by priority number (ascending)
+     * - Mixed: prioritized files first (sorted), then non-prioritized in original order
      */
     private function getAssetFiles(string &$html, string $pattern): array
     {
-        $files = [];
+        $filesWithPriority = [];
+        $filesWithoutPriority = [];
+
         if (preg_match_all($pattern, $html, $matches)) {
-            foreach ($matches[1] as $index => $path) {
+            foreach ($matches[1] as $index => $rawPath) {
                 // replace comment to empty
                 $html = str_replace($matches[0][$index], '', $html);
 
+                // Parse priority: "file, 3" -> path="file", priority=3
+                $parts = array_map('trim', explode(',', $rawPath, 2));
+                $path = $parts[0];
+                $priority = (isset($parts[1]) && is_numeric(trim($parts[1]))) ? (int)trim($parts[1]) : null;
+
                 $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
-                if (file_exists($realPath)) {
-                    $files[] = $realPath;
+                
+                // Check if path contains wildcard
+                if (strpos($path, '*') !== false) {
+                    // Convert path to glob pattern
+                    $globPattern = $this->skinPath . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $path);
+                    $matchedFiles = glob($globPattern);
+                    
+                    if ($matchedFiles) {
+                        // Sort files alphabetically for consistent ordering
+                        sort($matchedFiles);
+                        foreach ($matchedFiles as $matchedFile) {
+                            if (is_file($matchedFile)) {
+                                if ($priority !== null) {
+                                    $filesWithPriority[] = ['file' => $matchedFile, 'priority' => $priority];
+                                } else {
+                                    $filesWithoutPriority[] = $matchedFile;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Single file path
+                    if (file_exists($realPath)) {
+                        if ($priority !== null) {
+                            $filesWithPriority[] = ['file' => $realPath, 'priority' => $priority];
+                        } else {
+                            $filesWithoutPriority[] = $realPath;
+                        }
+                    }
                 }
             }
         }
-        return $files;
+
+        // Sort prioritized files by priority number (ascending)
+        usort($filesWithPriority, function ($a, $b) {
+            return $a['priority'] - $b['priority'];
+        });
+
+        // Prioritized files first, then non-prioritized in original order
+        $result = array_map(function ($item) { return $item['file']; }, $filesWithPriority);
+        return array_merge($result, $filesWithoutPriority);
     }
 
     /**

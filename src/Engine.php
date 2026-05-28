@@ -24,6 +24,7 @@ use Exception;
  * - <!--@base64(file)--> : Encode file as base64 data URI
  * - <!--@asset(file)--> : Copy asset file to public directory
  * - <!--@assetDir(directory)--> : Copy entire directory to public directory
+ * - <!--@echo(PHP_code)--> : Execute PHP code and output result
  * - <!--@contents--> : Placeholder for content in layouts
  * - {$variable} : Template variables with filters
  */
@@ -51,6 +52,7 @@ class Engine
         'base64' => '/<!--@base64\((.*?)\)-->/',
         'asset' => '/<!--@asset\((.*?)\)-->/',
         'assetDir' => '/<!--@assetDir\((.*?)\)-->/',
+        'echo' => '/<!--@echo\((.*?)\)-->/',
         'variables' => '/\{\$(.*?)\}/',
     ];
 
@@ -67,6 +69,8 @@ class Engine
     private string $skinPath;
     private string $fileExtension;
     private ?AssetManager $assetManager = null;
+    private bool $hasTracy = false;
+    private bool $cacheBusting = false;
 
     protected int $layoutModifyTime = 0;
     
@@ -76,7 +80,7 @@ class Engine
      * @param string $skinPath Path to template files
      * @param string $fileExtension Template file extension
      */
-    public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "")
+    public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "", bool $cacheBusting = false)
     {
         // if has \Flight Class
         if (class_exists('\Flight')) {
@@ -93,7 +97,6 @@ class Engine
                 $fileExtension = \Flight::get('flight.views.extension');
             }
         }
-
         
         // if empty set default
         if ($publicPath === "") {
@@ -110,9 +113,30 @@ class Engine
         }
 
         $this->publicPath = $publicPath;
-        $this->skinPath = $skinPath;
+        
+        if ($this->isAbsolutePath($skinPath)) {
+            $this->skinPath = $skinPath;
+        } else {
+            // Normalize path separators for relative paths
+            $normalizedPath = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $skinPath);
+            $this->skinPath = rtrim($publicPath, '/\\') . DIRECTORY_SEPARATOR . ltrim($normalizedPath, '/\\');
+        }
+        
         $this->assetPath = $assetPath;
         $this->fileExtension = $fileExtension;
+        $this->cacheBusting = $cacheBusting;
+
+        // Initialize Tracy logger if available
+        TemplateLogger::init();
+        TemplateLogger::addTracyPanel();
+        
+        // Log initialization
+        TemplateLogger::logInit([
+            'publicPath' => $this->publicPath,
+            'skinPath' => $this->skinPath,
+            'assetPath' => $this->assetPath,
+            'fileExtension' => $this->fileExtension,
+        ]);
         
         // Initialize AssetManager when paths are set
         if (isset($this->publicPath)) {
@@ -139,10 +163,16 @@ class Engine
      */
     public function render(string $template, array $data = []): void
     {
+        TemplateLogger::logTemplateStart($template, $data);
+        
         $templatePath = $this->skinPath . DIRECTORY_SEPARATOR . $template . $this->fileExtension;
         if (file_exists($templatePath)) {
             $templateHTML = $this->convertTemplate($templatePath, $data);
             $this->convertVariable($templateHTML, $data);
+            
+            TemplateLogger::logTemplateEnd($template, strlen($templateHTML));
+            TemplateLogger::logSummary();
+            
             echo $templateHTML;
         } else {
             throw new Exception("Template file not found: " . $templatePath);
@@ -187,6 +217,9 @@ class Engine
             $layout = $matches[1];
             $layoutPath = $this->skinPath . DIRECTORY_SEPARATOR . $layout . $this->fileExtension;
             if (file_exists($layoutPath)) {
+                // Log layout usage
+                TemplateLogger::logLayout($layout, $layoutPath);
+                
                 // save layout modification time
                 $this->layoutModifyTime = filemtime($layoutPath);
 
@@ -199,7 +232,7 @@ class Engine
 
                 // insert content into layout
                 if (preg_match(self::PATTERN['content'], $layoutHtml)) {
-                    $html = preg_replace(self::PATTERN['content'], $html, $layoutHtml);
+                    $html = preg_replace(self::PATTERN['content'], str_replace(['\\', '$'], ['\\\\', '\\$'], $html), $layoutHtml);
                 } else {
                     throw new Exception("Content Comment not has " . $layoutPath . " file\n" . "need \"" . str_replace('/', '', self::PATTERN['content']) . "\" comment in layout file");
                 }
@@ -213,6 +246,9 @@ class Engine
             foreach ($matches[1] as $index => $import) {
                 $importPath = $this->skinPath . DIRECTORY_SEPARATOR . $import . $this->fileExtension;
                 if (file_exists($importPath)) {
+                    // Log import
+                    TemplateLogger::logImport($import, $importPath);
+                    
                     ob_start();
                     include $importPath;
                     $importHtml = ob_get_clean();
@@ -227,8 +263,11 @@ class Engine
         // 주석 제거
         $html = preg_replace(self::PATTERN['comment'], '', $html);
 
+        // @echo 처리
+        $this->processEcho($html, $data);
+
         // Asset 파일을 컴파일하고 HTML에 추가합니다.
-        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath);
+        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting);
         
         $assetCompiler->compileAssets(AssetType::CSS_SINGLE, $templatePath, $html, self::PATTERN);
         $assetCompiler->compileAssets(AssetType::CSS, $templatePath, $html, self::PATTERN);
@@ -254,6 +293,17 @@ class Engine
     }
 
     /**
+     * Process @echo directives by executing PHP code
+     *
+     * @param string $html HTML content to process
+     * @param array $data Template data for variable scope
+     */
+    private function processEcho(string &$html, array $data): void
+    {
+        EchoProcessor::process($html, $data);
+    }
+
+    /**
      * Convert template variables with filters and commands
      *
      * @param string $html HTML content to process
@@ -264,7 +314,9 @@ class Engine
         if (preg_match_all(self::PATTERN['variables'], $html, $matches)) {
             foreach ($matches[1] as $variable) {
                 $expValue = explode('|', $variable);
-                $value = $data[$expValue[0]] ?? '';
+                $originalValue = $data[$expValue[0]] ?? '';
+                $value = $originalValue;
+                $filters = [];
 
                 if (count($expValue) > 1) {
                     // for loop
@@ -280,6 +332,7 @@ class Engine
                             }
                             $command = $exp[0];
                             $commentValue = $exp[1];
+                            $filters[] = $command;
 
                             switch ($command) {
                                 case 'default':
@@ -295,10 +348,16 @@ class Engine
                             }
                         // function
                         } else if (VariableFunction::hasFunction($exp)) {
+                            $filters[] = $exp;
                             $value = VariableFunction::$exp($value);
                         }
                     }
                 }
+                
+                // Log variable usage with original and transformed values
+                // Always pass transformed value if filters were applied, even if the result is the same
+                $transformedValue = !empty($filters) ? $value : null;
+                TemplateLogger::logVariable($expValue[0], $originalValue, $filters, $transformedValue);
                 
                 $html = str_replace('{$' . $variable . '}', $value, $html);
             }
@@ -314,20 +373,30 @@ class Engine
     {
         if (preg_match_all(self::PATTERN['base64'], $html, $matches)) {
             foreach ($matches[1] as $path) {
+                $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
+                $fileSize = file_exists($realPath) ? filesize($realPath) : 0;
+                
                 if ($this->assetManager) {
                     $base64 = $this->assetManager->processBase64($path);
                     if ($base64) {
+                        // Log base64 encoding
+                        if ($fileSize > 0) {
+                            TemplateLogger::logBase64($path, $fileSize);
+                        }
                         $html = str_replace("<!--@base64($path)-->", $base64, $html);
                     }
                 } else {
                     // Fallback to original method
-                    $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                     if (file_exists($realPath)) {
                         $data = file_get_contents($realPath);
                         $finfo = finfo_open(FILEINFO_MIME_TYPE);
                         $mimeType = finfo_file($finfo, $realPath);
                         finfo_close($finfo);
                         $base64 = 'data:' . $mimeType . ';base64,' . base64_encode($data);
+                        
+                        // Log base64 encoding
+                        TemplateLogger::logBase64($path, $fileSize);
+                        
                         $html = str_replace("<!--@base64($path)-->", $base64, $html);
                     }
                 }
@@ -346,6 +415,12 @@ class Engine
         if (preg_match_all(self::PATTERN['assetDir'], $html, $matches)) {
             foreach ($matches[1] as $index => $path) {
                 if ($this->assetManager) {
+                    $sourcePath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
+                    $destination = $this->assetManager->copyAsset($path);
+                    
+                    // Log asset directory copy
+                    TemplateLogger::logAssetCopy($sourcePath, $destination, true);
+                    
                     $this->assetManager->copyAsset($path);
                 }
                 // Remove the directive from HTML (assetDir is for copying only, no output)
@@ -357,7 +432,12 @@ class Engine
         if (preg_match_all(self::PATTERN['asset'], $html, $matches)) {
             foreach ($matches[1] as $index => $path) {
                 if ($this->assetManager) {
+                    $sourcePath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                     $publicUrl = $this->assetManager->copyAsset($path);
+                    
+                    // Log asset copy
+                    TemplateLogger::logAssetCopy($sourcePath, $publicUrl, false);
+                    
                     $html = str_replace($matches[0][$index], $publicUrl, $html);
                 } else {
                     // Fallback: just return the path as-is
@@ -376,13 +456,10 @@ class Engine
     {
         $this->publicPath = $path;
         
-        // Initialize or update AssetManager
-        if (isset($this->skinPath)) {
-            $assetTargetPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
-                ? $this->assetPath 
-                : $this->publicPath . DIRECTORY_SEPARATOR . $this->assetPath;
-            
-            $webRootPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
+        // Initialize or update AssetManager if asset path is already set
+        if (isset($this->skinPath) && isset($this->assetPath)) {
+            $assetTargetPath = $this->resolveAssetPath($this->assetPath);
+            $webRootPath = $this->isAbsolutePath($this->assetPath) 
                 ? basename($this->assetPath)
                 : $this->assetPath;
                 
@@ -391,9 +468,11 @@ class Engine
     }
 
     /**
-     * Set asset path for asset storage (can be relative to public path or absolute path)
+     * Set asset path for asset storage (supports both relative and absolute paths)
      *
-     * @param string $path Asset path (e.g., 'assets', '/var/www/static', '/full/path/to/assets')
+     * @param string $path Asset path 
+     *                     - Relative: 'assets', 'static/files' (relative to public path)
+     *                     - Absolute: '/var/www/assets', 'C:\www\assets'
      */
     public function setAssetPath(string $path): void
     {
@@ -401,11 +480,8 @@ class Engine
         
         // Update AssetManager if it exists
         if (isset($this->skinPath) && isset($this->publicPath)) {
-            $assetTargetPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
-                ? $this->assetPath 
-                : $this->publicPath . DIRECTORY_SEPARATOR . $this->assetPath;
-            
-            $webRootPath = (strpos($this->assetPath, DIRECTORY_SEPARATOR) !== false || strpos($this->assetPath, '/') !== false) 
+            $assetTargetPath = $this->resolveAssetPath($this->assetPath);
+            $webRootPath = $this->isAbsolutePath($this->assetPath) 
                 ? basename($this->assetPath)
                 : $this->assetPath;
                 
@@ -414,14 +490,76 @@ class Engine
     }
 
     /**
-     * Set skin/template path
+     * Check if a path is absolute
+     *
+     * @param string $path Path to check
+     * @return bool True if absolute path, false if relative
+     */
+    private function isAbsolutePath(string $path): bool
+    {
+        // Unix/Linux absolute path (starts with /)
+        if (str_starts_with($path, '/')) {
+            return true;
+        }
+        
+        // Windows absolute path (starts with drive letter like C:\)
+        if (preg_match('/^[a-zA-Z]:[\\\\\/]/', $path)) {
+            return true;
+        }
+        
+        // UNC path (starts with \\)
+        if (str_starts_with($path, '\\\\')) {
+            return true;
+        }
+        
+        return false;
+    }
+
+    /**
+     * Resolve asset path (relative to public path or absolute)
+     *
+     * @param string $assetPath Asset path to resolve
+     * @return string Resolved absolute path
+     */
+    private function resolveAssetPath(string $assetPath): string
+    {
+        if ($this->isAbsolutePath($assetPath)) {
+            return $assetPath;
+        }
+        
+        // Relative path - combine with public path
+        return rtrim($this->publicPath, '/\\') . DIRECTORY_SEPARATOR . ltrim($assetPath, '/\\');
+    }
+
+    /**
+     * Set skin/template path (supports both relative and absolute paths)
      *
      * @param string $path Template path
+     *                     - Relative: 'views', 'templates/pages' (relative to public path)
+     *                     - Absolute: '/var/www/templates', 'C:\www\templates'
      */
     public function setSkinPath(string $path): void
     {
-        $this->skinPath = $path;
+        if ($this->isAbsolutePath($path)) {
+            $this->skinPath = $path;
+        } else {
+            // Normalize path separators for relative paths
+            $normalizedPath = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $path);
+            $this->skinPath = rtrim($this->publicPath, '/\\') . DIRECTORY_SEPARATOR . ltrim($normalizedPath, '/\\');
+        }
+            
+        // Update AssetManager if it exists
+        if (isset($this->assetManager) && isset($this->assetPath)) {
+            $assetTargetPath = $this->resolveAssetPath($this->assetPath);
+            $webRootPath = $this->isAbsolutePath($this->assetPath) 
+                ? basename($this->assetPath)
+                : $this->assetPath;
+                
+            $this->assetManager = new AssetManager($this->skinPath, $assetTargetPath, $webRootPath);
+        }
     }
+
+
 
     /**
      * Set template file extension
@@ -431,6 +569,27 @@ class Engine
     public function setFileExtension(string $extension): void
     {
         $this->fileExtension = $extension;
+    }
+
+    /**
+     * Enable or disable cache busting for asset URLs
+     * When enabled, appends ?{filemtime} to compiled asset URLs
+     *
+     * @param bool $enabled Whether to enable cache busting
+     */
+    public function setCacheBusting(bool $enabled): void
+    {
+        $this->cacheBusting = $enabled;
+    }
+
+    /**
+     * Get cache busting setting
+     *
+     * @return bool Whether cache busting is enabled
+     */
+    public function getCacheBusting(): bool
+    {
+        return $this->cacheBusting;
     }
 
     /**

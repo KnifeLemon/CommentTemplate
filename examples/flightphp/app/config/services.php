@@ -1,9 +1,19 @@
 <?php
 
-use CommentTemplate\CommentTemplate;
+use Tracy\Debugger;
+use flight\debug\tracy\TracyExtensionLoader;
+use KnifeLemon\CommentTemplate\Engine;
+
+// Enable Tracy Debugger
+Debugger::enable(Debugger::DEVELOPMENT);
+
+Flight::set('flight.content_length', false);
+if(Debugger::$showBar === true) {
+	new TracyExtensionLoader(Flight::app());
+}
 
 // Template Overried
-$app->register('view', CommentTemplate::class, [], function (CommentTemplate $builder) use ($app) {
+$app->register('view', Engine::class, [], function (Engine $builder) use ($app) {
     $builder->setPublicPath($app->get('flight.views.topPath'));
     $builder->setAssetPath($app->get('flight.views.assetPath'));
     $builder->setSkinPath($app->get('flight.views.path'));

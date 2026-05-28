@@ -35,8 +35,12 @@ require_once 'vendor/autoload.php';
 use KnifeLemon\CommentTemplate\Engine;
 
 // Initialize template engine
-$template = new Engine(__DIR__ . '/templates', '.php');
-$template->setPublicPath(__DIR__ . '/public');
+$template = new Engine();
+$template->setPublicPath(__DIR__);        // Root directory (where index.php is)
+$template->setSkinPath('templates');      // Relative to public path
+$template->setAssetPath('assets');        // Relative to public path
+$template->setFileExtension('.php');
+$template->setCacheBusting(true);         // Append ?timestamp to asset URLs
 
 // Render template
 $template->render('homepage', [
@@ -58,10 +62,11 @@ use KnifeLemon\CommentTemplate\Engine;
 $app = Flight::app();
 
 $app->register('view', Engine::class, [], function (Engine $engine) {
-    $engine->setTemplatesPath(__DIR__ . '/views');
-    $engine->setPublicPath(__DIR__ . '/public');
-    $engine->setAssetPath('assets');
+    $engine->setPublicPath(__DIR__);           // Root directory (where index.php is)
+    $engine->setSkinPath('views');             // Relative to public path
+    $engine->setAssetPath('assets');           // Relative to public path
     $engine->setFileExtension('.php');
+    $engine->setCacheBusting(true);            // Enable cache busting
 });
 
 $app->map('render', function(string $template, array $data) use ($app): void {
@@ -80,10 +85,11 @@ use KnifeLemon\CommentTemplate\Engine;
 $app = Flight::app();
 
 $app->register('view', Engine::class, [
-    __DIR__ . '/public',    // Public path
-    __DIR__ . '/views',     // Templates path  
-    'assets',               // Asset path
-    '.php'                  // File extension
+    __DIR__,                // Public path (root directory where index.php is)
+    'views',                // Templates path (relative to public path) 
+    'assets',               // Asset path (relative to public path)
+    '.php',                 // File extension
+    true                    // Enable cache busting
 ]);
 
 $app->map('render', function(string $template, array $data) use ($app): void {
@@ -132,12 +138,14 @@ Use layouts to create a common structure:
 #### CSS Files
 ```html
 <!--@css(/css/styles.css)-->          <!-- Minified and cached -->
+<!--@css(/css/*.css)-->               <!-- Load all CSS files in folder (sorted alphabetically) -->
 <!--@cssSingle(/css/critical.css)-->  <!-- Single file, not minified -->
 ```
 
 #### JavaScript Files
 ```html
 <!--@js(/js/script.js)-->             <!-- Minified, loaded at bottom -->
+<!--@js(/js/*.js)-->                  <!-- Load all JS files in folder (sorted alphabetically) -->
 <!--@jsAsync(/js/analytics.js)-->     <!-- Minified, loaded at bottom with async -->
 <!--@jsDefer(/js/utils.js)-->         <!-- Minified, loaded at bottom with defer -->
 <!--@jsTop(/js/critical.js)-->        <!-- Minified, loaded in head -->
@@ -147,6 +155,72 @@ Use layouts to create a common structure:
 <!--@jsSingleAsync(/js/ads.js)-->     <!-- Single file, not minified, async -->
 <!--@jsSingleDefer(/js/social.js)-->  <!-- Single file, not minified, defer -->
 ```
+
+**Wildcard Support:**
+- Use `*` to match multiple files: `<!--@css(/css/*.css)-->`
+- Files are processed in alphabetical order for consistent output
+- Works with all asset directives: `@css`, `@js`, `@jsAsync`, `@jsDefer`, etc.
+
+**Priority Ordering:**
+
+All asset directives (`@css`, `@cssSingle`, `@js`, `@jsAsync`, `@jsDefer`, `@jsTop`, `@jsTopAsync`, `@jsTopDefer`, `@jsSingle`, `@jsSingleAsync`, `@jsSingleDefer`) support optional priority ordering by adding a number after the file path:
+
+```html
+<!--@js(file, priority)-->
+<!--@css(file, priority)-->
+```
+
+Priority rules:
+- **No priority**: Files are loaded in the order they appear in the template
+- **All prioritized**: Sorted by priority number (ascending)
+- **Mixed**: Prioritized files first (sorted by number), then non-prioritized in original order
+
+```html
+<!-- No priority: loaded in order file1 → file2 → file3 -->
+<!--@js(js/file1.js)-->
+<!--@js(js/file2.js)-->
+<!--@js(js/file3.js)-->
+
+<!-- All prioritized: loaded in order file2 → file3 → file1 -->
+<!--@js(js/file1.js, 3)-->
+<!--@js(js/file2.js, 1)-->
+<!--@js(js/file3.js, 2)-->
+
+<!-- Mixed: prioritized first, then non-prioritized → file2 → file1 → file3 -->
+<!--@js(js/file1.js, 3)-->
+<!--@js(js/file2.js, 1)-->
+<!--@js(js/file3.js)-->
+
+<!-- Works with CSS too -->
+<!--@css(css/reset.css, 1)-->
+<!--@css(css/theme.css, 3)-->
+<!--@css(css/layout.css, 2)-->
+```
+
+#### Cache Busting
+
+Enable cache busting to append a timestamp query string (`?{filemtime}`) to compiled asset URLs. This forces browsers to reload assets when files are updated.
+
+```php
+// Via constructor (5th parameter)
+$template = new Engine(__DIR__, 'views', 'assets', '.php', true);
+
+// Via setter
+$template->setCacheBusting(true);
+```
+
+**Output comparison:**
+```html
+<!-- cacheBusting = false (default) -->
+<link rel="stylesheet" href="/assets/css/a1b2c3.css">
+<script src="/assets/js/d4e5f6.js"></script>
+
+<!-- cacheBusting = true -->
+<link rel="stylesheet" href="/assets/css/a1b2c3.css?1742486400">
+<script src="/assets/js/d4e5f6.js?1742486400"></script>
+```
+
+Works with all asset types: `@css`, `@cssSingle`, `@js`, `@jsAsync`, `@jsDefer`, `@jsTop`, `@jsTopAsync`, `@jsTopDefer`, `@jsSingle`, `@jsSingleAsync`, `@jsSingleDefer`.
 
 #### Base64 Encoding
 ```html
@@ -200,32 +274,129 @@ const imageData = '<!--@base64(images/icon.png)-->';
 - URLs are generated with correct asset paths
 - Base64 encoding works in CSS/JS files too
 
-### Asset Path Configuration
+### PHP Code Execution
 
-You can configure where assets are stored using either relative or absolute paths:
+Execute PHP code and output the result using `<!--@echo()-->`:
+
+```html
+<!-- Execute PHP functions and constants -->
+<div>Current time: <!--@echo(date('Y-m-d H:i:s'))--></div>
+<div>PHP Version: <!--@echo(PHP_VERSION)--></div>
+<div>App Version: <!--@echo(APP_VERSION)--></div>
+```
+
+**In JavaScript files:**
+```javascript
+// Generate dynamic URLs with Flight framework
+location.href = '<!--@echo(Flight::getUrl('login'))-->';
+const apiUrl = '<!--@echo(Flight::getUrl('api'))-->';
+const dashboardUrl = '<!--@echo(Flight::getUrl('dashboard'))-->';
+
+// Access constants and configuration
+const DEBUG_MODE = <!--@echo(DEBUG ? 'true' : 'false')-->;
+const MAX_UPLOAD = <!--@echo(MAX_FILE_SIZE)-->;
+```
+
+**In CSS files:**
+```css
+/* Dynamic theme values */
+.theme {
+    --primary-color: <!--@echo($theme['primary'] ?? '#007bff')-->;
+    --font-url: url('<!--@echo(CDN_URL . '/fonts/custom.woff2')-->');
+}
+
+.logo {
+    background: url('<!--@echo(Flight::getUrl('static') . '/logo.png')-->');
+}
+```
+
+**Features:**
+- Executes any PHP expression (functions, constants, class methods)
+- Supports nested parentheses and string literals
+- Handles complex expressions like `Flight::getUrl('route')`
+- Works in HTML templates, CSS files, and JavaScript files
+- Access template variables when used in template context
+- Errors are silently replaced with empty string
+
+**Important Notes:**
+- Template variables (`$data`) are available in HTML templates
+- In CSS/JS files, only global functions, constants, and static methods are accessible
+- The code is executed during template compilation
+- Use carefully as it executes arbitrary PHP code
+
+### Path Configuration
+
+CommentTemplate provides intelligent path handling for both relative and absolute paths:
+
+#### Public Path
+The **Public Path** is the root directory of your web application, typically where `index.php` resides. This is the document root that web servers serve files from.
 
 ```php
-$template = new CommentTemplate('/path/to/templates', '.php');
-$template->setPublicPath('/path/to/public');
+// Example: if your index.php is at /var/www/html/myapp/index.php
+$template->setPublicPath('/var/www/html/myapp');  // Root directory
 
-// Relative to public path (default behavior)
-$template->setAssetPath('assets');        // → /path/to/public/assets/
-$template->setAssetPath('static/files');  // → /path/to/public/static/files/
+// Windows example: if your index.php is at C:\xampp\htdocs\myapp\index.php
+$template->setPublicPath('C:\\xampp\\htdocs\\myapp');
+```
 
-// Absolute paths
+#### Templates Path Configuration
+
+Templates path supports both relative and absolute paths:
+
+```php
+$template = new Engine();
+$template->setPublicPath('/var/www/html/myapp');  // Root directory (where index.php is)
+
+// Relative paths - automatically combined with public path
+$template->setSkinPath('views');           // → /var/www/html/myapp/views/
+$template->setSkinPath('templates/pages'); // → /var/www/html/myapp/templates/pages/
+
+// Absolute paths - used as-is (Unix/Linux)
+$template->setSkinPath('/var/www/templates');      // → /var/www/templates/
+$template->setSkinPath('/full/path/to/templates'); // → /full/path/to/templates/
+
+// Windows absolute paths
+$template->setSkinPath('C:\\www\\templates');     // → C:\www\templates\
+$template->setSkinPath('D:/projects/templates');  // → D:/projects/templates/
+
+// UNC paths (Windows network shares)
+$template->setSkinPath('\\\\server\\share\\templates'); // → \\server\share\templates\
+```
+
+#### Asset Path Configuration
+
+Asset path also supports both relative and absolute paths:
+
+```php
+// Relative paths - automatically combined with public path
+$template->setAssetPath('assets');        // → /var/www/html/myapp/assets/
+$template->setAssetPath('static/files');  // → /var/www/html/myapp/static/files/
+
+// Absolute paths - used as-is (Unix/Linux)
 $template->setAssetPath('/var/www/cdn');           // → /var/www/cdn/
 $template->setAssetPath('/full/path/to/assets');   // → /full/path/to/assets/
 
-// FlightPHP integration with absolute path
-Flight::set('flight.views.assetPath', Flight::get('flight.views.topPath') . '/assets');
+// Windows absolute paths
+$template->setAssetPath('C:\\www\\static');       // → C:\www\static\
+$template->setAssetPath('D:/projects/assets');    // → D:/projects/assets/
+
+// UNC paths (Windows network shares)
+$template->setAssetPath('\\\\server\\share\\assets'); // → \\server\share\assets\
 ```
 
+**Smart Path Detection:**
+- **Relative Paths**: No leading separators (`/`, `\`) or drive letters
+- **Unix Absolute**: Starts with `/` (e.g., `/var/www/assets`)
+- **Windows Absolute**: Starts with drive letter (e.g., `C:\www`, `D:/assets`)
+- **UNC Paths**: Starts with `\\` (e.g., `\\server\share`)
+
 **How it works:**
-- `@css` and `@js` directives create minified files in: `{publicPath}/{assetPath}/css/` or `{publicPath}/{assetPath}/js/`
-- `@asset` directive copies single files to: `{publicPath}/{assetPath}/{relativePath}`
-- `@assetDir` directive copies entire directories to: `{publicPath}/{assetPath}/{relativePath}`
-- Files are only copied when source is newer than destination
-- URLs are generated with the configured asset path
+- All paths are automatically resolved based on type (relative vs absolute)
+- Relative paths are combined with the public path
+- `@css` and `@js` create minified files in: `{resolvedAssetPath}/css/` or `{resolvedAssetPath}/js/`
+- `@asset` copies single files to: `{resolvedAssetPath}/{relativePath}`
+- `@assetDir` copies directories to: `{resolvedAssetPath}/{relativePath}`
+- Smart caching: files only copied when source is newer than destination
 
 #### Asset Directory Copying Examples
 
@@ -250,7 +421,7 @@ Flight::set('flight.views.assetPath', Flight::get('flight.views.topPath') . '/as
 **Directory structure example:**
 ```
 templates/
-├── assets/
+├── resources/
 │   ├── images/
 │   │   ├── logo.png
 │   │   └── banner.jpg
@@ -260,11 +431,11 @@ templates/
 │       └── app.js
 └── layout.php
 
-After <!--@assetDir(assets)--> in template:
+After <!--@assetDir(resources)--> in template:
 
 public/
 └── assets/           # (configured asset path)
-    └── assets/       # (copied directory)
+    └── resources/       # (copied directory)
         ├── images/
         ├── css/
         └── js/
@@ -346,7 +517,7 @@ Template comments are completely removed from the output and won't appear in the
 
 #### Constructor
 ```php
-public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "")
+public function __construct(string $publicPath = "", string $skinPath = "", string $assetPath = "", string $fileExtension = "", bool $cacheBusting = false)
 ```
 
 #### Methods
@@ -361,13 +532,16 @@ public function __construct(string $publicPath = "", string $skinPath = "", stri
 - Set public path for asset compilation
 
 **setSkinPath(string $path): void**
-- Set template directory path
+- Set template directory path (supports both relative and absolute paths)
 
 **setFileExtension(string $extension): void**
 - Set template file extension
 
 **setAssetPath(string $path): void**
-- Set asset storage path relative to public directory
+- Set asset storage path (supports both relative and absolute paths)
+
+**setCacheBusting(bool $enabled): void**
+- Enable or disable cache busting (appends `?{filemtime}` to asset URLs)
 
 **getPublicPath(): string**
 - Get current public path
@@ -380,6 +554,9 @@ public function __construct(string $publicPath = "", string $skinPath = "", stri
 
 **getAssetPath(): string**
 - Get current asset storage path
+
+**getCacheBusting(): bool**
+- Get current cache busting setting
 
 This will:
 1. Minify and combine CSS files
@@ -406,6 +583,58 @@ composer phpstan
 ```bash
 composer test-coverage
 ```
+
+## Tracy Debugger Integration
+
+CommentTemplate includes integration with [Tracy Debugger](https://tracy.nette.org/) for development logging and debugging.
+
+![Comment Template Tracy](https://raw.githubusercontent.com/KnifeLemon/CommentTemplate/refs/heads/master/tracy.jpeg)
+
+### Installation
+
+```bash
+composer require tracy/tracy
+```
+
+### Usage
+
+```php
+<?php
+use KnifeLemon\CommentTemplate\Engine;
+use Tracy\Debugger;
+
+// Enable Tracy (must be called before any output)
+Debugger::enable(Debugger::DEVELOPMENT);
+
+// Use CommentTemplate as normal - logging happens automatically
+$template = new Engine();
+$template->setPublicPath(__DIR__);
+$template->setSkinPath('templates');
+$template->setAssetPath('assets');
+
+$template->render('homepage', ['title' => 'Hello World']);
+```
+
+### Debug Panel Features
+
+CommentTemplate adds a custom panel to Tracy's debug bar with four tabs:
+
+- **Overview**: Configuration, performance metrics, and counts
+- **Assets**: CSS/JS compilation details with compression ratios
+- **Variables**: Original and transformed values with applied filters
+- **Timeline**: Chronological view of all template operations
+
+### What Gets Logged
+
+- Template rendering (start/end, duration, layouts, imports)
+- Asset compilation (CSS/JS files, sizes, compression ratios)
+- Variable processing (original/transformed values, filters)
+- Asset operations (base64 encoding, file copying)
+- Performance metrics (duration, memory usage)
+
+**Note:** Zero performance impact when Tracy is not installed or disabled.
+
+See `examples/tracy/` and `examples/flightphp/` for complete working examples.
 
 ## License
 
