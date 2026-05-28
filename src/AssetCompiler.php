@@ -357,10 +357,20 @@ class AssetCompiler
      */
     private function getDirAndFileName(string $path): array
     {
-        // explode with DIRECTORY_SEPARATOR OR /
-        $paths = preg_split('/[\/\\\\]/', $path);
-        $fileName = array_pop($paths);
-        $dir = end($paths);
+        $normalizedPath = str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $path);
+        $normalizedSkinPath = rtrim(str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $this->skinPath), DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+
+        if (strpos($normalizedPath, $normalizedSkinPath) === 0) {
+            $normalizedPath = substr($normalizedPath, strlen($normalizedSkinPath));
+        }
+
+        $relativePath = trim(str_replace(DIRECTORY_SEPARATOR, '/', $normalizedPath), '/');
+        $fileName = basename($relativePath);
+        $dir = dirname($relativePath);
+        if ($dir === '.') {
+            $dir = '';
+        }
+
         return [
             'dir' => $dir,
             'name' => $fileName
