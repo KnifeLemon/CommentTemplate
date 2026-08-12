@@ -297,6 +297,65 @@ class CommentTemplateTest extends TestCase
         $this->assertEquals('fake-font-data', file_get_contents($this->tempDir . '/public/assets/assets/fonts/custom.woff2'));
     }
 
+    /**
+     * A template that picks its layout at runtime must not share one compiled bundle
+     * between the layouts - each layout pulls in a different asset set, so a shared
+     * bundle file would be overwritten back and forth and serve the wrong CSS.
+     */
+    public function testLayoutSpecificBundlesDoNotCollide()
+    {
+        mkdir($this->tempDir . '/templates/css', 0755, true);
+        file_put_contents($this->tempDir . '/templates/css/shared.css', 'body { margin: 0; }');
+        file_put_contents($this->tempDir . '/templates/css/guest-only.css', '#main { display: block; }');
+        file_put_contents($this->tempDir . '/templates/css/console-only.css', '#main { display: grid; }');
+
+        file_put_contents(
+            $this->tempDir . '/templates/guest_layout.php',
+            '<html><head><!--@css(css/guest-only.css)--></head><body><!--@contents--></body></html>'
+        );
+        file_put_contents(
+            $this->tempDir . '/templates/console_layout.php',
+            '<html><head><!--@css(css/console-only.css)--></head><body><!--@contents--></body></html>'
+        );
+
+        // 하나의 템플릿이 데이터에 따라 레이아웃을 바꿔 선택하는 구조
+        $pageContent = '<?php echo $useConsole ? \'<!--@layout(console_layout)-->\' : \'<!--@layout(guest_layout)-->\'; ?>'
+            . '<!--@css(css/shared.css)--><p>Page</p>';
+        file_put_contents($this->tempDir . '/templates/switching_page.php', $pageContent);
+
+        $extractHref = function (string $html): string {
+            $this->assertMatchesRegularExpression('/<link rel="stylesheet" href="([^"]+)">/', $html);
+            preg_match('/<link rel="stylesheet" href="([^"]+)">/', $html, $m);
+            return explode('?', $m[1])[0];
+        };
+
+        $guestHref   = $extractHref($this->templateEngine->fetch('switching_page', ['useConsole' => false]));
+        $consoleHref = $extractHref($this->templateEngine->fetch('switching_page', ['useConsole' => true]));
+
+        // 레이아웃마다 별도의 번들 파일로 컴파일되어야 합니다.
+        $this->assertNotEquals($guestHref, $consoleHref, 'Each layout must compile to its own bundle file');
+
+        $guestBundle   = file_get_contents($this->tempDir . '/public' . $guestHref);
+        $consoleBundle = file_get_contents($this->tempDir . '/public' . $consoleHref);
+
+        $this->assertStringContainsString('display:block', str_replace(' ', '', $guestBundle));
+        $this->assertStringNotContainsString('display:grid', str_replace(' ', '', $guestBundle));
+
+        $this->assertStringContainsString('display:grid', str_replace(' ', '', $consoleBundle));
+        $this->assertStringNotContainsString('display:block', str_replace(' ', '', $consoleBundle));
+
+        // 두 레이아웃 모두 공통 에셋은 그대로 포함합니다.
+        $this->assertStringContainsString('margin:0', str_replace(' ', '', $guestBundle));
+        $this->assertStringContainsString('margin:0', str_replace(' ', '', $consoleBundle));
+
+        // 게스트 레이아웃을 다시 렌더해도 콘솔 번들이 덮어써지지 않아야 합니다.
+        $this->templateEngine->fetch('switching_page', ['useConsole' => false]);
+        $this->assertStringContainsString(
+            'display:grid',
+            str_replace(' ', '', file_get_contents($this->tempDir . '/public' . $consoleHref))
+        );
+    }
+
     private function removeDirectory($dir)
     {
         if (!is_dir($dir)) {

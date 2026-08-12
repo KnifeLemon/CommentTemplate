@@ -15,15 +15,17 @@ class AssetCompiler
     private string $assetPath;
     private array $data;
     private bool $cacheBusting;
+    private string $layoutName;
 
-    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false)
+    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false, string $layoutName = '')
     {
         $this->publicPath = $publicPath;
         $this->skinPath = $skinPath;
         $this->layoutModifyTime = $layoutModifyTime;
         $this->data = $data;
         $this->cacheBusting = $cacheBusting;
-        
+        $this->layoutName = $layoutName;
+
         // Support both relative and absolute asset paths
         if (strpos($assetPath, DIRECTORY_SEPARATOR) !== false || strpos($assetPath, '/') !== false) {
             // Absolute path - extract relative part from publicPath
@@ -70,7 +72,9 @@ class AssetCompiler
     private function compileMultipleAssets(string $assetType, string $assetExtension, array $pathInfo, string $cachePath, string $appendFileName, string $templatePath, string &$html, array $patterns): void
     {
         // create one fileName for all files
-        $hashedFileName = $this->hashMurmur3($appendFileName . $pathInfo['name']);
+        // The layout name is part of the key: a template rendered through two different
+        // layouts pulls in two different asset sets, so each must get its own bundle file.
+        $hashedFileName = $this->hashMurmur3($appendFileName . $pathInfo['name'] . $this->getLayoutKey());
 
         $minifier = null;
         if ($assetType === AssetType::CSS) {
@@ -265,6 +269,23 @@ class AssetCompiler
     {
         EchoProcessor::process($content, $data);
         return $content;
+    }
+
+    /**
+     * Get the layout part of the bundle cache key
+     *
+     * Returns an empty string when the template has no layout, so bundle names
+     * stay identical to previous versions for layout-less templates.
+     *
+     * @return string Cache key fragment
+     */
+    private function getLayoutKey(): string
+    {
+        if ($this->layoutName === '') {
+            return '';
+        }
+
+        return '@' . trim(str_replace(['\\', '/'], '/', $this->layoutName), '/');
     }
 
     /**

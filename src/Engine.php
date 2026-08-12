@@ -212,6 +212,11 @@ class Engine
         include $templatePath;
         $html = ob_get_clean();
 
+        // 이번 렌더의 레이아웃 정보입니다. 에셋 번들 캐시 키로 쓰이므로
+        // 이전 render() 호출의 값이 남지 않도록 매번 초기화합니다.
+        $layoutName = '';
+        $this->layoutModifyTime = 0;
+
         // layout pattern
         if (preg_match(self::PATTERN['layout'], $html, $matches)) {
             $layout = $matches[1];
@@ -219,9 +224,10 @@ class Engine
             if (file_exists($layoutPath)) {
                 // Log layout usage
                 TemplateLogger::logLayout($layout, $layoutPath);
-                
+
                 // save layout modification time
                 $this->layoutModifyTime = filemtime($layoutPath);
+                $layoutName = $layout;
 
                 ob_start();
                 include $layoutPath;
@@ -267,7 +273,9 @@ class Engine
         $this->processEcho($html, $data);
 
         // Asset 파일을 컴파일하고 HTML에 추가합니다.
-        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting);
+        // 같은 템플릿이라도 레이아웃이 다르면 포함되는 에셋 목록이 달라지므로
+        // 레이아웃 이름을 번들 캐시 키에 포함시킵니다.
+        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting, $layoutName);
         
         $assetCompiler->compileAssets(AssetType::CSS_SINGLE, $templatePath, $html, self::PATTERN);
         $assetCompiler->compileAssets(AssetType::CSS, $templatePath, $html, self::PATTERN);
