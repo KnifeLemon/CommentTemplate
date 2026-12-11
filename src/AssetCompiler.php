@@ -16,8 +16,10 @@ class AssetCompiler
     private array $data;
     private bool $cacheBusting;
     private string $layoutName;
+    /** @var array<string, true>|null Directive tokens written in template files (null: every directive in the HTML) */
+    private ?array $trusted;
 
-    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false, string $layoutName = '')
+    public function __construct(string $publicPath, string $skinPath, int $layoutModifyTime = 0, string $assetPath = 'assets', array $data = [], bool $cacheBusting = false, string $layoutName = '', ?array $trusted = null)
     {
         $this->publicPath = $publicPath;
         $this->skinPath = $skinPath;
@@ -25,6 +27,7 @@ class AssetCompiler
         $this->data = $data;
         $this->cacheBusting = $cacheBusting;
         $this->layoutName = $layoutName;
+        $this->trusted = $trusted;
 
         // Support both relative and absolute asset paths
         if (strpos($assetPath, DIRECTORY_SEPARATOR) !== false || strpos($assetPath, '/') !== false) {
@@ -242,8 +245,8 @@ class AssetCompiler
             '/(?:<!--|\/\*)\s*@base64\((.*?)\)\s*(?:-->|\*\/)/',
             function($matches) {
                 $path = trim($matches[1]); // path (trim whitespace)
-                $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
-                if (file_exists($realPath)) {
+                $realPath = DirectiveGuard::resolveInside($this->skinPath, $path);
+                if ($realPath !== null && is_file($realPath)) {
                     $data = file_get_contents($realPath);
                     $finfo = finfo_open(FILEINFO_MIME_TYPE);
                     $mimeType = finfo_file($finfo, $realPath);
@@ -415,6 +418,11 @@ class AssetCompiler
 
         if (preg_match_all($pattern, $html, $matches)) {
             foreach ($matches[1] as $index => $rawPath) {
+                // A directive that came from data is left as it is (never bundled)
+                if ($this->trusted !== null && isset($this->trusted[$matches[0][$index]]) === false) {
+                    continue;
+                }
+
                 // replace comment to empty
                 $html = str_replace($matches[0][$index], '', $html);
 
@@ -422,6 +430,11 @@ class AssetCompiler
                 $parts = array_map('trim', explode(',', $rawPath, 2));
                 $path = $parts[0];
                 $priority = (isset($parts[1]) && is_numeric(trim($parts[1]))) ? (int)trim($parts[1]) : null;
+
+                // Files outside the template directory are never read
+                if (DirectiveGuard::hasTraversal($path) === true) {
+                    continue;
+                }
 
                 $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                 
@@ -434,7 +447,12 @@ class AssetCompiler
                     if ($matchedFiles) {
                         // Sort files alphabetically for consistent ordering
                         sort($matchedFiles);
+                        $skinReal = realpath($this->skinPath);
                         foreach ($matchedFiles as $matchedFile) {
+                            $matchedReal = realpath($matchedFile);
+                            if ($skinReal === false || $matchedReal === false || DirectiveGuard::isInside($skinReal, $matchedReal) === false) {
+                                continue;
+                            }
                             if (is_file($matchedFile)) {
                                 if ($priority !== null) {
                                     $filesWithPriority[] = ['file' => $matchedFile, 'priority' => $priority];
@@ -446,7 +464,7 @@ class AssetCompiler
                     }
                 } else {
                     // Single file path
-                    if (file_exists($realPath)) {
+                    if (file_exists($realPath) && DirectiveGuard::resolveInside($this->skinPath, $path) !== null) {
                         if ($priority !== null) {
                             $filesWithPriority[] = ['file' => $realPath, 'priority' => $priority];
                         } else {

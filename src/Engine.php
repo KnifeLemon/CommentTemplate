@@ -168,7 +168,7 @@ class Engine
         $templatePath = $this->skinPath . DIRECTORY_SEPARATOR . $template . $this->fileExtension;
         if (file_exists($templatePath)) {
             $templateHTML = $this->convertTemplate($templatePath, $data);
-            $this->convertVariable($templateHTML, $data);
+            $this->convertVariable($templateHTML, $data, $this->trustedTokens());
             
             TemplateLogger::logTemplateEnd($template, strlen($templateHTML));
             TemplateLogger::logSummary();
@@ -217,8 +217,12 @@ class Engine
         $layoutName = '';
         $this->layoutModifyTime = 0;
 
-        // layout pattern
-        if (preg_match(self::PATTERN['layout'], $html, $matches)) {
+        // Directives written in template files. Text that came from data is never processed.
+        $trusted = $this->trustedTokens();
+
+        // layout pattern (the first one written in the template file)
+        $matches = $this->firstTrustedMatch(self::PATTERN['layout'], $html, $trusted);
+        if ($matches !== null) {
             $layout = $matches[1];
             $layoutPath = $this->skinPath . DIRECTORY_SEPARATOR . $layout . $this->fileExtension;
             if (file_exists($layoutPath)) {
@@ -248,8 +252,12 @@ class Engine
         }
 
         // 임포트 패턴
+        $trusted = $this->trustedTokens();
         if (preg_match_all(self::PATTERN['import'], $html, $matches)) {
             foreach ($matches[1] as $index => $import) {
+                if (isset($trusted[$matches[0][$index]]) === false) {
+                    continue;
+                }
                 $importPath = $this->skinPath . DIRECTORY_SEPARATOR . $import . $this->fileExtension;
                 if (file_exists($importPath)) {
                     // Log import
@@ -266,16 +274,27 @@ class Engine
             }
         }
 
-        // 주석 제거
-        $html = preg_replace(self::PATTERN['comment'], '', $html);
+        $trusted = $this->trustedTokens();
+
+        // 주석 제거 (템플릿 파일에 적힌 주석만. 데이터 속 '{*' 가 뒤쪽 '*}' 와 짝지어 화면을 지우지 않게 정확한 글자로 지운다)
+        $comments = [];
+        foreach ($trusted as $token => $unused) {
+            if (strncmp($token, '{*', 2) === 0) {
+                $comments[] = $token;
+            }
+        }
+        usort($comments, static fn($a, $b) => strlen($b) - strlen($a));
+        if (count($comments) > 0) {
+            $html = str_replace($comments, '', $html);
+        }
 
         // @echo 처리
-        $this->processEcho($html, $data);
+        $this->processEcho($html, $data, $trusted);
 
         // Asset 파일을 컴파일하고 HTML에 추가합니다.
         // 같은 템플릿이라도 레이아웃이 다르면 포함되는 에셋 목록이 달라지므로
         // 레이아웃 이름을 번들 캐시 키에 포함시킵니다.
-        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting, $layoutName);
+        $assetCompiler = new AssetCompiler($this->publicPath, $this->skinPath, $this->layoutModifyTime, $this->assetPath, $data, $this->cacheBusting, $layoutName, $trusted);
         
         $assetCompiler->compileAssets(AssetType::CSS_SINGLE, $templatePath, $html, self::PATTERN);
         $assetCompiler->compileAssets(AssetType::CSS, $templatePath, $html, self::PATTERN);
@@ -289,8 +308,8 @@ class Engine
         $assetCompiler->compileAssets(AssetType::JS_ASYNC, $templatePath, $html, self::PATTERN);
         $assetCompiler->compileAssets(AssetType::JS_DEFER, $templatePath, $html, self::PATTERN);
         
-        $this->encodeBase64($html);
-        $this->processAssets($html);
+        $this->encodeBase64($html, $trusted);
+        $this->processAssets($html, $trusted);
         
         // Clean up empty lines left by directive removal
         $html = preg_replace('/^\s*\n/m', '', $html);
@@ -305,10 +324,39 @@ class Engine
      *
      * @param string $html HTML content to process
      * @param array $data Template data for variable scope
+     * @param array<string, true> $trusted Directive tokens written in template files
      */
-    private function processEcho(string &$html, array $data): void
+    private function processEcho(string &$html, array $data, array $trusted): void
     {
-        EchoProcessor::process($html, $data);
+        EchoProcessor::process($html, $data, $trusted);
+    }
+
+    /**
+     * Directive tokens written in the template files loaded so far
+     *
+     * @return array<string, true>
+     */
+    private function trustedTokens(): array
+    {
+        return DirectiveGuard::trustedTokens($this->skinPath, self::PATTERN);
+    }
+
+    /**
+     * First match of a pattern whose text is written in a template file
+     *
+     * @param array<string, true> $trusted
+     * @return array|null preg_match style groups
+     */
+    private function firstTrustedMatch(string $pattern, string $html, array $trusted): ?array
+    {
+        if (preg_match_all($pattern, $html, $matches, PREG_SET_ORDER) > 0) {
+            foreach ($matches as $match) {
+                if (isset($trusted[$match[0]]) === true) {
+                    return $match;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -316,11 +364,15 @@ class Engine
      *
      * @param string $html HTML content to process
      * @param array $data Template data
+     * @param array<string, true> $trusted Directive tokens written in template files
      */
-    private function convertVariable(string &$html, array $data): void
+    private function convertVariable(string &$html, array $data, array $trusted): void
     {
         if (preg_match_all(self::PATTERN['variables'], $html, $matches)) {
-            foreach ($matches[1] as $variable) {
+            foreach ($matches[1] as $index => $variable) {
+                if (isset($trusted[$matches[0][$index]]) === false) {
+                    continue;
+                }
                 $expValue = explode('|', $variable);
                 $originalValue = $data[$expValue[0]] ?? '';
                 $value = $originalValue;
@@ -376,13 +428,22 @@ class Engine
      * Encode files as base64 data URIs
      *
      * @param string $html HTML content to process
+     * @param array<string, true> $trusted Directive tokens written in template files
      */
-    private function encodeBase64(string &$html): void
+    private function encodeBase64(string &$html, array $trusted): void
     {
         if (preg_match_all(self::PATTERN['base64'], $html, $matches)) {
-            foreach ($matches[1] as $path) {
-                $realPath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
-                $fileSize = file_exists($realPath) ? filesize($realPath) : 0;
+            foreach ($matches[1] as $index => $path) {
+                // Only written in a template file, and only inside the template directory
+                if (isset($trusted[$matches[0][$index]]) === false) {
+                    continue;
+                }
+                $realPath = DirectiveGuard::resolveInside($this->skinPath, $path);
+                if ($realPath === null) {
+                    $html = str_replace($matches[0][$index], '', $html);
+                    continue;
+                }
+                $fileSize = filesize($realPath);
                 
                 if ($this->assetManager) {
                     $base64 = $this->assetManager->processBase64($path);
@@ -416,12 +477,17 @@ class Engine
      * Process asset directives and copy files to public directory
      *
      * @param string $html HTML content to process
+     * @param array<string, true> $trusted Directive tokens written in template files
      */
-    private function processAssets(string &$html): void
+    private function processAssets(string &$html, array $trusted): void
     {
         // Process @assetDir directive (directories) - copy only, no output
         if (preg_match_all(self::PATTERN['assetDir'], $html, $matches)) {
             foreach ($matches[1] as $index => $path) {
+                // A whole directory is copied only when a template file asks for it
+                if (isset($trusted[$matches[0][$index]]) === false) {
+                    continue;
+                }
                 if ($this->assetManager) {
                     $sourcePath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                     $destination = $this->assetManager->copyAsset($path);
@@ -439,6 +505,16 @@ class Engine
         // Process @asset directive (single files)
         if (preg_match_all(self::PATTERN['asset'], $html, $matches)) {
             foreach ($matches[1] as $index => $path) {
+                // Asset paths may also come from code (e.g. menu icons passed as data), so an
+                // untrusted one is allowed only for a plain web file that exists in the template directory
+                if (isset($trusted[$matches[0][$index]]) === false
+                    && (DirectiveGuard::isSafeAssetPath($path) === false || DirectiveGuard::resolveInside($this->skinPath, $path) === null)) {
+                    continue;
+                }
+                if (DirectiveGuard::hasTraversal($path) === true) {
+                    $html = str_replace($matches[0][$index], '', $html);
+                    continue;
+                }
                 if ($this->assetManager) {
                     $sourcePath = $this->skinPath . DIRECTORY_SEPARATOR . $path;
                     $publicUrl = $this->assetManager->copyAsset($path);

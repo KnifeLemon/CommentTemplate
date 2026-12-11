@@ -27,7 +27,15 @@ class AssetManager
      */
     public function copyAsset(string $relativePath): string
     {
+        // Never read or write outside the source and public directories
+        if (DirectiveGuard::hasTraversal($relativePath) === true) {
+            return '';
+        }
         $relativeOriginal = ltrim($relativePath, '/\\');
+        $existing = $this->sourceDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relativeOriginal);
+        if (file_exists($existing) === true && DirectiveGuard::resolveInside($this->sourceDir, $relativeOriginal) === null) {
+            return '';
+        }
 
         // Avoid duplicating the asset root when callers pass paths that already include it
         $webRootNormalized = trim(str_replace(['\\', '/'], '/', $this->webRootPath), '/');
@@ -79,9 +87,9 @@ class AssetManager
      */
     public function processBase64(string $relativePath): string
     {
-        $sourcePath = $this->sourceDir . DIRECTORY_SEPARATOR . ltrim($relativePath, '/\\');
-        
-        if (file_exists($sourcePath)) {
+        $sourcePath = DirectiveGuard::resolveInside($this->sourceDir, $relativePath);
+
+        if ($sourcePath !== null && is_file($sourcePath)) {
             // Also copy to public for browser caching option
             $this->copyAsset($relativePath);
             
